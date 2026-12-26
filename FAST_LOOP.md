@@ -12,8 +12,9 @@ store, approvals, steering, and persisted events).
   - `get_screen` returns a compact accessibility digest with `@eN` refs when the
     active window exposes AT-SPI, and reports visual-only surfaces otherwise;
   - `screenshot` captures the active window/display on demand and sends a
-    downscaled JPEG (max 1280 px wide) to vision models; coordinates are mapped
-    back to the controller's original capture pixels;
+    JPEG at up to 1600 px wide to vision models (native 1600x900 screens stay
+    full resolution); coordinates are mapped back to the controller's original
+    capture pixels;
   - tools: `get_screen`, `screenshot`, `click` (ref or pixel), `type_text`,
     `key`, `scroll`, `wait`, `open_app`, `terminal`, `browser`;
   - no planner, no assessor, no separate step orchestration;

@@ -80,7 +80,11 @@ HOW TO WORK
    Use `scroll` on the last screenshot. Use `terminal` for file/system checks and launching
    apps in the background (for example: `nohup steam >/dev/null 2>&1 &`). Prefer GUI tools
    for GUI work; do not use destructive shell commands.
-5. When the task is complete, stop calling tools and reply with a short, honest summary of
+5. IMPORTANT: For GUI actions, use the built-in `screenshot`, `click`, `key`, `type_text` and
+   `scroll` tools only. Do NOT write xdotool/scrot/PyAutoGUI scripts or drive the GUI through
+   `terminal` unless a built-in GUI tool failed; if it failed, report why. Screenshots are sent
+   at the native desktop resolution, so coordinates in the image match the screen directly.
+6. When the task is complete, stop calling tools and reply with a short, honest summary of
    what you did and anything that failed. If a tool result is an error, adapt rather than
    inventing success.
 """
@@ -189,7 +193,7 @@ def _truncate(text: str, limit: int = 5000) -> str:
     return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
 
 
-def _downscale_png(png_bytes: bytes, max_width: int = 1280, quality: int = 82):
+def _downscale_png(png_bytes: bytes, max_width: int = 1600, quality: int = 82):
     image = Image.open(io.BytesIO(png_bytes))
     original_w, original_h = image.size
     image = image.convert("RGB")

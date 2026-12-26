@@ -56,6 +56,10 @@ class FastRunnerHelpers(unittest.TestCase):
         self.assertEqual((sw, sh), (1280, 720))
         self.assertTrue(jpeg.startswith(b"\xff\xd8"))
         self.assertEqual(Image.open(io.BytesIO(jpeg)).size, (1280, 720))
+        # Native desktop-sized captures stay at full resolution for accurate coordinates.
+        jpeg, ow, oh, sw, sh = _downscale_png(source.getvalue())
+        self.assertEqual((sw, sh), (1600, 900))
+        self.assertEqual(Image.open(io.BytesIO(jpeg)).size, (1600, 900))
 
     def test_current_tool_actions_validate(self):
         actions = _ACTIONS.validate_python([
