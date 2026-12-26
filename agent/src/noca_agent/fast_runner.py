@@ -101,7 +101,10 @@ HOW TO WORK
    at the native desktop resolution, so coordinates in the image match the screen directly.
    Older screenshots are replaced with "[earlier screenshot omitted]"; rely on the current
    screenshot and the conversation's action history.
-6. When the task is complete, stop calling tools and reply with a short, honest summary of
+6. If an action does not change the screen, do not repeat the same click/key more than once:
+   re-read the screenshot and try a different control, or press Return when the game says a unit
+   needs orders. Explain briefly why you are choosing each action.
+7. When the task is complete, stop calling tools and reply with a short, honest summary of
    what you did and anything that failed. If a tool result is an error, adapt rather than
    inventing success.
 """
@@ -119,7 +122,7 @@ def _effort_for(model: ModelSettings) -> str | None:
         return override
     hint = f"{model.profile_model or ''} {model.model}".lower()
     if "deepseek" in hint or "qwen" in hint:
-        return "none"
+        return "low"
     return None
 
 

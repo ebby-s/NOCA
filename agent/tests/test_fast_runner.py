@@ -72,11 +72,11 @@ class FastRunnerHelpers(unittest.TestCase):
         ])
         self.assertEqual([type(a).__name__ for a in actions], ["Click", "TypeText", "Hotkey", "Scroll"])
 
-    def test_effort_defaults_to_none_for_reasoning_models(self):
+    def test_effort_defaults_to_low_for_reasoning_models(self):
         model = ModelSettings(model="noca/general", base_url="http://x/v1", profile_model="local:deepseek-v4.1-flash")
-        self.assertEqual(_effort_for(model), "none")
-        explicit = ModelSettings(model="noca/general", base_url="http://x/v1", reasoning_effort="low")
-        self.assertEqual(_effort_for(explicit), "low")
+        self.assertEqual(_effort_for(model), "low")
+        explicit = ModelSettings(model="noca/general", base_url="http://x/v1", reasoning_effort="none")
+        self.assertEqual(_effort_for(explicit), "none")
 
 
 class FastRunnerImagePruning(unittest.TestCase):

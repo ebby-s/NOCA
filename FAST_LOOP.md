@@ -18,7 +18,7 @@ store, approvals, steering, and persisted events).
   - tools: `get_screen`, `screenshot`, `click` (ref or pixel), `type_text`,
     `key`, `scroll`, `wait`, `open_app`, `terminal`, `browser`;
   - no planner, no assessor, no separate step orchestration;
-  - `reasoning_effort` defaults to `none` for DeepSeek/Qwen model profiles (can
+  - `reasoning_effort` defaults to `low` for DeepSeek/Qwen model profiles (can
     be overridden in model config or with `NOCA_FAST_REASONING_EFFORT`);
   - keeps NOCA store events (`noca task events`, `noca-watch`), approvals
     (`respond`), steering (`inject` → replan), pause/resume and stop;
