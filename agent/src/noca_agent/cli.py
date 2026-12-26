@@ -294,14 +294,14 @@ def main(argv: list[str] | None = None) -> int:
                 response = {"answer": args.answer} if args.answer is not None else {"decision": args.decision}
                 data = Store(settings.state_dir).respond(task_id, args.request_id, response)
             elif args.command == "resume":
-                from noca_agent.orchestrator import resume_task
+                from noca_agent.fast_runner import resume_task
                 data = asyncio.run(resume_task(settings, task_id))
             elif args.command == "replan":
                 data = Store(settings.state_dir).queue_control(
                     task_id, "replan-" + uuid4().hex, "replan", {"message": args.message})
             else:
                 from noca_agent.executor import needs_approval
-                from noca_agent.orchestrator import run_task
+                from noca_agent.fast_runner import run_task
                 data = asyncio.run(run_task(
                     settings, task_id, args.query, args.mode,
                     approval_required=lambda tool, arguments: not args.approve_tools
