@@ -13,6 +13,8 @@ from noca_agent.fast_runner import (
     _compact_node,
     _downscale_png,
     _effort_for,
+    _image_positions,
+    _prune_old_images,
     _strip_images,
 )
 
@@ -75,6 +77,47 @@ class FastRunnerHelpers(unittest.TestCase):
         self.assertEqual(_effort_for(model), "none")
         explicit = ModelSettings(model="noca/general", base_url="http://x/v1", reasoning_effort="low")
         self.assertEqual(_effort_for(explicit), "low")
+
+
+class FastRunnerImagePruning(unittest.TestCase):
+    @staticmethod
+    def history(images):
+        messages = [{"role": "system", "content": "system"}]
+        for i in range(images):
+            messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}"}]})
+            messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Here is the screenshot you just captured."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,img{i}"}},
+                ],
+            })
+        return messages
+
+    def test_no_prune_below_keep_plus_batch(self):
+        messages = self.history(12)  # keep 3 + batch 10 => threshold 13
+        self.assertEqual(_prune_old_images(messages, keep=3, batch=10), 0)
+        self.assertEqual(len(_image_positions(messages)), 12)
+
+    def test_batch_prune_keeps_newest_images_and_tool_pairing(self):
+        messages = self.history(14)
+        removed = _prune_old_images(messages, keep=3, batch=10)
+        self.assertEqual(removed, 10)
+        positions = _image_positions(messages)
+        self.assertEqual(len(positions), 4)
+        remaining_urls = [messages[mi]["content"][pi]["image_url"]["url"] for mi, pi in positions]
+        self.assertEqual(remaining_urls, ["data:image/jpeg;base64,img10", "data:image/jpeg;base64,img11",
+                                          "data:image/jpeg;base64,img12", "data:image/jpeg;base64,img13"])
+        # Text placeholders replace images; message count and tool pairing are unchanged.
+        self.assertEqual(sum(1 for m in messages if m.get("role") == "tool"), 14)
+        placeholder_count = sum(
+            1 for m in messages for part in (m.get("content") if isinstance(m.get("content"), list) else [])
+            if isinstance(part, dict) and part.get("text") == "[earlier screenshot omitted]"
+        )
+        self.assertEqual(placeholder_count, 10)
+        # A second call is a no-op until another batch accumulates.
+        self.assertEqual(_prune_old_images(messages, keep=3, batch=10), 0)
 
 
 class FastRunnerWindowChoice(unittest.TestCase):

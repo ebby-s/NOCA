@@ -22,7 +22,10 @@ store, approvals, steering, and persisted events).
     be overridden in model config or with `NOCA_FAST_REASONING_EFFORT`);
   - keeps NOCA store events (`noca task events`, `noca-watch`), approvals
     (`respond`), steering (`inject` → replan), pause/resume and stop;
-  - no history pruning/compaction (intentionally omitted).
+  - screenshot history pruning: keeps the newest 3 images, and when more than
+    13 accumulate replaces the oldest 10 with `[earlier screenshot omitted]` in
+    one batch (cache-friendly; tunable with `NOCA_FAST_KEEP_IMAGES` and
+    `NOCA_FAST_PRUNE_IMAGE_BATCH`). Text tool results/actions are kept in full.
 - `agent/src/noca_agent/cli.py` — `run` and `resume` use the fast runner.
 - `agent/tests/test_fast_runner.py` — unit tests for helpers and window choice.
 

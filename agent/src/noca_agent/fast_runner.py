@@ -64,6 +64,21 @@ _TOOL_NAMES = {
     "wait", "open_app", "terminal", "browser",
 }
 
+
+def _env_positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Keep only the newest few screenshots; older image blocks become text placeholders.
+# Pruning happens in batches so the prompt prefix stays stable between prune events,
+# which keeps provider prompt caching effective. Tunable with environment variables.
+KEEP_RECENT_IMAGES = _env_positive_int("NOCA_FAST_KEEP_IMAGES", 3)
+PRUNE_IMAGE_BATCH = _env_positive_int("NOCA_FAST_PRUNE_IMAGE_BATCH", 10)
+
 SYSTEM_PROMPT = """You are a desktop-control agent operating a real Linux desktop on Carrier.
 You can see the screen through tools and act with mouse, keyboard, terminal and browser tools.
 
@@ -84,6 +99,8 @@ HOW TO WORK
    `scroll` tools only. Do NOT write xdotool/scrot/PyAutoGUI scripts or drive the GUI through
    `terminal` unless a built-in GUI tool failed; if it failed, report why. Screenshots are sent
    at the native desktop resolution, so coordinates in the image match the screen directly.
+   Older screenshots are replaced with "[earlier screenshot omitted]"; rely on the current
+   screenshot and the conversation's action history.
 6. When the task is complete, stop calling tools and reply with a short, honest summary of
    what you did and anything that failed. If a tool result is an error, adapt rather than
    inventing success.
@@ -191,6 +208,39 @@ def _strip_images(value: Any) -> Any:
 def _truncate(text: str, limit: int = 5000) -> str:
     text = str(text)
     return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
+
+
+def _image_positions(messages: list[dict]) -> list[tuple[int, int]]:
+    positions = []
+    for mi, message in enumerate(messages):
+        content = message.get("content")
+        if isinstance(content, list):
+            for pi, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    positions.append((mi, pi))
+    return positions
+
+
+def _prune_old_images(messages: list[dict], *, keep: int = KEEP_RECENT_IMAGES,
+                      batch: int = PRUNE_IMAGE_BATCH) -> int:
+    """Replace older screenshot image parts with text placeholders.
+
+    Keeps the newest ``keep`` images. When more than ``keep + batch`` images are
+    present, removes the oldest multiple-of-``batch`` images in one pass. This
+    keeps the prefix byte-identical for several turns between prunes, preserving
+    prompt-cache hits, while bounding screenshot token growth.
+    """
+    keep = max(1, int(keep))
+    batch = max(1, int(batch))
+    positions = _image_positions(messages)
+    total = len(positions)
+    removable = total - keep
+    if removable < batch:
+        return 0
+    prune_count = (removable // batch) * batch
+    for mi, pi in positions[:prune_count]:
+        messages[mi]["content"][pi] = {"type": "text", "text": "[earlier screenshot omitted]"}
+    return prune_count
 
 
 def _downscale_png(png_bytes: bytes, max_width: int = 1600, quality: int = 82):
@@ -581,6 +631,16 @@ class FastSession:
 
     async def _call_model(self) -> tuple[str | None, list[dict], str | None]:
         client = await self._get_client()
+        pruned = _prune_old_images(self.messages)
+        if pruned:
+            self._save_sidecar()
+            remaining = len(_image_positions(self.messages))
+            self._audit({
+                "event": "screenshot_history_pruned",
+                "step_id": FAST_STEP_ID,
+                "removed": pruned,
+                "remaining": remaining,
+            })
         model = self.model_settings
         kwargs: dict[str, Any] = {
             "model": model.model,
