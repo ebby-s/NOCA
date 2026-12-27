@@ -30,7 +30,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import yaml
-from pydantic_ai.capabilities import Capability
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from pydantic_ai.capabilities import Capability
 
 SKILLS_DIR = Path(__file__).parent / "skills"
 # Deployments that accept skill uploads keep them outside the installed package,
@@ -130,8 +132,9 @@ def skills_for(profile: str, directory: Path | None = None) -> list[Skill]:
     return [skill for skill in load_library(directory).values() if profile in skill.profiles]
 
 
-def deferred_capabilities(skills: list[Skill]) -> list[Capability]:
+def deferred_capabilities(skills: list[Skill]) -> list["Capability"]:
     """Each skill as a deferred capability: listed in the catalog, loaded with load_capability."""
+    from pydantic_ai.capabilities import Capability
     return [Capability(id=skill.name, description=skill.description, instructions=skill.instructions,
                        defer_loading=True) for skill in skills]
 

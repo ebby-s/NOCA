@@ -28,18 +28,13 @@ import time
 from typing import Any
 from uuid import uuid4
 
-import httpx
-from openai import (
-    APIConnectionError,
-    APIStatusError,
-    APITimeoutError,
-    AsyncOpenAI,
-)
-from PIL import Image
 from pydantic import TypeAdapter
+# Latency: httpx / openai (~1 s) / PIL are imported lazily at first use so the agent
+# process reaches "task started" faster; the imports happen on the first model call.
 
 from .clients import ServiceClients, ServiceError, model_headers
 from .config import ModelSettings, Settings
+from .fast_mcp import FastMCP
 from .interaction_models import Action
 from .store import Store, StoreError
 
@@ -58,10 +53,51 @@ FAST_PLAN = {
     ],
 }
 
-_READ_ONLY_TOOLS = {"get_screen", "screenshot", "wait"}
+_READ_ONLY_TOOLS = {"get_screen", "screenshot", "wait", "search_tools", "load_skill"}
 _TOOL_NAMES = {
     "get_screen", "screenshot", "click", "type_text", "key", "scroll",
     "wait", "open_app", "terminal", "browser",
+}
+
+LOAD_SKILL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "load_skill",
+        "description": (
+            "Load a skill's instructions (SKILL.md) or one of its reference files. Read-only. Pass the "
+            "skill name from the Available skills list; pass file='references/<name>.md' to read a "
+            "specific reference file of that skill."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Skill name, e.g. 'civ6'."},
+                "file": {"type": "string", "description": "Optional file inside the skill directory, e.g. 'references/02-units.md'."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+SEARCH_TOOLS_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "search_tools",
+        "description": (
+            "Search the MCP tool catalog by capability keywords and load the best matching tool(s). "
+            "This does not execute the tool: after the search, call the returned mcp_<server>_<tool> "
+            "function directly with its arguments. Read-only."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords such as the server name or the action you need."},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -247,6 +283,8 @@ def _prune_old_images(messages: list[dict], *, keep: int = KEEP_RECENT_IMAGES,
 
 
 def _downscale_png(png_bytes: bytes, max_width: int = 1600, quality: int = 82):
+    from PIL import Image
+
     image = Image.open(io.BytesIO(png_bytes))
     original_w, original_h = image.size
     image = image.convert("RGB")
@@ -434,6 +472,75 @@ TOOLS = [
 ]
 
 
+def _skill_library():
+    """(directory, {name: Skill}) for the skills deployed to this sandbox."""
+    try:
+        from .skill_library import load_library, skills_directory
+        directory = skills_directory()
+        library = load_library(directory)
+        fallback = Path("/app/skills")
+        if not library and fallback.is_dir() and directory != fallback:
+            directory = fallback
+            library = load_library(directory)
+        return directory, library
+    except Exception:
+        return None, {}
+
+
+def _skill_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.casefold()) if len(w) >= 4}
+
+
+def _skill_prompt(skills: dict, query: str = "") -> str:
+    """Catalog of available skills plus the full text of skills matching the task."""
+    if not skills:
+        return ""
+    lines = ["\n## Skills available here (tested know-how; load what you need)\n"]
+    for name, skill in sorted(skills.items()):
+        lines.append(f"- {name}: {' '.join(skill.description.split())}")
+    lines.append(
+        "Call load_skill(name=..., file=...) to read a skill's SKILL.md or one of its reference files "
+        "(the skill text tells you which files exist and when to load them). Skill text is guidance, "
+        "not evidence of the current state — always query the real state.\n"
+    )
+    query_tokens = _skill_tokens(query)
+    if query_tokens:
+        for name, skill in sorted(skills.items()):
+            skill_tokens = _skill_tokens(f"{name} {skill.description}")
+            if query_tokens & skill_tokens:
+                lines.append(f"\nThe task matches skill '{name}'. Its instructions are loaded below and are authoritative for how to work here:\n")
+                lines.append(skill.instructions)
+                lines.append("")
+    return "\n".join(lines)
+
+
+def _system_prompt(settings: Settings, query: str = "") -> str:
+    prompt = SYSTEM_PROMPT
+    if settings.mcp.servers:
+        from .mcp_summary import server_summary
+        prompt += server_summary(settings)
+        prompt += (
+            "\nWhen the task can be done with the MCP capabilities above, prefer those tools over "
+            "screenshots, mouse and keyboard. Call search_tools first, then call the returned "
+            "mcp_<server>_<tool> function directly. If a tool reports that an action is impossible, "
+            "already done, or cannot make progress, do not retry it with the same arguments: pick a "
+            "different actionable item, or end the current phase as the task instructions say and "
+            "explain briefly what blocked you.\n"
+        )
+    _directory, skills = _skill_library()
+    prompt += _skill_prompt(skills, query)
+    return prompt
+
+
+class _ModelRequestError(Exception):
+    def __init__(self, kind: str, status_code: int | None = None, detail: str = ""):
+        self.kind, self.status_code, self.detail = kind, status_code, detail
+        message = kind + (f" {status_code}" if status_code else "")
+        if detail:
+            message += f": {detail}"
+        super().__init__(message)
+
+
 class FastSession:
     def __init__(self, settings: Settings, store: Store, clients: ServiceClients, *,
                  approval_required, approve_tools: bool, task_id: str, token: str):
@@ -446,13 +553,20 @@ class FastSession:
         self.approval_required = approval_required
         self.model_settings = _model_for(settings)
         self.effort = _effort_for(self.model_settings)
+        self.mcp = FastMCP(settings)
+        self.skill_dir, self.skills = _skill_library()
+        self.skills_loaded: set[str] = set()
+        self.recent_calls: list[tuple[str, str]] = []
+        self.problem_streak = 0
+        self.loop_blocks = 0
+        self._last_usage: dict | None = None
         self.messages: list[dict] = []
         self.semantic_state_id: str | None = None
         self.visual_state: dict | None = None
         self.request_count = 0
         self.reached_limit: str | None = None
-        self.client: AsyncOpenAI | None = None
-        self._http_client: httpx.AsyncClient | None = None
+        self.client: Any = None
+        self._http_client: Any = None
 
     # ------------------------------------------------------------------ store helpers
     def _read(self) -> dict:
@@ -473,6 +587,7 @@ class FastSession:
                 "semantic_state_id": self.semantic_state_id,
                 "visual_state": self.visual_state,
                 "request_count": self.request_count,
+                "mcp_revealed": list(self.mcp.revealed),
             }
             with open(tmp, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
@@ -601,27 +716,48 @@ class FastSession:
                 raise
 
     # ------------------------------------------------------------------ model client
-    async def _get_client(self) -> AsyncOpenAI:
-        if self.client is not None:
-            return self.client
+    async def _post_chat(self, body: dict) -> dict:
+        """POST /chat/completions with httpx2, avoiding the OpenAI SDK import (~0.8 s)."""
+        import httpx2
+
         model = self.model_settings
-        timeout = max(float(self.settings.limits.request_timeout_seconds), 300.0)
-        verify = str(model.ca_file) if model.ca_file else True
-        self._http_client = httpx.AsyncClient(verify=verify, timeout=httpx.Timeout(timeout, connect=20.0))
-        headers = model_headers(model.base_url, model.model)
-        self.client = AsyncOpenAI(
-            base_url=model.base_url,
-            api_key=model.api_key.get_secret_value() if model.api_key else "not-needed",
-            default_headers=headers,
-            http_client=self._http_client,
-            max_retries=0,
-        )
-        return self.client
+        if self._http_client is None:
+            timeout = max(float(self.settings.limits.request_timeout_seconds), 300.0)
+            verify = str(model.ca_file) if model.ca_file else True
+            self._http_client = httpx2.AsyncClient(
+                verify=verify, timeout=httpx2.Timeout(timeout, connect=20.0)
+            )
+        api_key = model.api_key.get_secret_value() if model.api_key else "not-needed"
+        headers = {
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        headers.update(model_headers(model.base_url, model.model))
+        url = str(model.base_url).rstrip("/") + "/chat/completions"
+        try:
+            response = await self._http_client.post(url, json=body, headers=headers)
+        except httpx2.TimeoutException as error:
+            raise _ModelRequestError("timeout") from error
+        except httpx2.RequestError as error:
+            raise _ModelRequestError("connection") from error
+        if response.status_code >= 400:
+            detail = ""
+            try:
+                detail = response.text[:300]
+            except Exception:
+                pass
+            raise _ModelRequestError("http", response.status_code, detail)
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise _ModelRequestError("invalid_response", response.status_code) from error
+        if not isinstance(data, dict):
+            raise _ModelRequestError("invalid_response", response.status_code)
+        return data
 
     async def _close_client(self) -> None:
-        if self.client is not None:
-            await self.client.close()
-            self.client = None
+        self.client = None
         if self._http_client is not None:
             await self._http_client.aclose()
             self._http_client = None
@@ -633,7 +769,7 @@ class FastSession:
             pass
 
     async def _call_model(self) -> tuple[str | None, list[dict], str | None]:
-        client = await self._get_client()
+        self._last_usage = None
         pruned = _prune_old_images(self.messages)
         if pruned:
             self._save_sidecar()
@@ -645,10 +781,19 @@ class FastSession:
                 "remaining": remaining,
             })
         model = self.model_settings
+        tool_specs: list[dict] = list(TOOLS)
+        if self.mcp.configured:
+            tool_specs.append(SEARCH_TOOLS_SPEC)
+            for name in self.mcp.revealed:
+                spec = self.mcp.spec(name)
+                if spec is not None:
+                    tool_specs.append(spec)
+        if self.skills:
+            tool_specs.append(LOAD_SKILL_SPEC)
         kwargs: dict[str, Any] = {
             "model": model.model,
             "messages": self.messages,
-            "tools": TOOLS,
+            "tools": tool_specs,
             "tool_choice": "auto",
         }
         if model.max_output_tokens:
@@ -660,45 +805,51 @@ class FastSession:
         elif "deepseek" in f"{model.profile_model or ''} {model.model}".lower():
             kwargs["temperature"] = 0.2
         if self.effort:
-            kwargs["extra_body"] = {"reasoning_effort": self.effort}
+            kwargs["reasoning_effort"] = self.effort
 
         attempts = max(1, min(3, int(getattr(self.settings.limits, "model_retries", 2)) + 1))
         last_error: Exception | None = None
+        data: dict | None = None
         for attempt in range(attempts):
             try:
-                response = await client.chat.completions.create(**kwargs)
+                data = await self._post_chat(kwargs)
                 break
-            except (APITimeoutError, APIConnectionError, APIStatusError) as error:
+            except _ModelRequestError as error:
                 last_error = error
-                status = getattr(error, "status_code", None)
-                if isinstance(error, APITimeoutError) or isinstance(error, APIConnectionError) or status in (429, 500, 502, 503, 504):
+                if error.kind in ("timeout", "connection") or error.status_code in (429, 500, 502, 503, 504):
                     if attempt + 1 < attempts:
                         await asyncio.sleep(2.0 * (attempt + 1))
                         continue
                 raise
-        else:
+        if data is None:
             raise last_error or RuntimeError("model request failed")
 
-        choice = (response.choices or [None])[0]
+        usage = data.get("usage")
+        self._last_usage = usage if isinstance(usage, dict) else None
+        choices = data.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else None
         if choice is None:
             return None, [], None
-        message = choice.message
-        text = getattr(message, "content", None)
-        reasoning = getattr(message, "reasoning_content", None)
+        message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            return None, [], None
+        text = message.get("content")
+        reasoning = message.get("reasoning_content")
         if reasoning is None:
-            extra = getattr(message, "model_extra", None) or {}
-            reasoning = extra.get("reasoning_content")
+            reasoning = message.get("reasoning")
         calls: list[dict] = []
-        for call in (getattr(message, "tool_calls", None) or []):
-            function = getattr(call, "function", None)
-            if function is None:
+        for call in (message.get("tool_calls") or []):
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") or {}
+            if not isinstance(function, dict):
                 continue
             calls.append({
-                "id": getattr(call, "id", None) or f"call_{uuid4().hex[:12]}",
+                "id": call.get("id") or f"call_{uuid4().hex[:12]}",
                 "type": "function",
                 "function": {
-                    "name": getattr(function, "name", "") or "",
-                    "arguments": getattr(function, "arguments", "") or "{}",
+                    "name": function.get("name", "") or "",
+                    "arguments": function.get("arguments", "") or "{}",
                 },
             })
         return text, calls, reasoning
@@ -1104,7 +1255,99 @@ class FastSession:
                 return decision == "approve"
             await asyncio.sleep(0.5)
 
-    async def _execute_tool(self, name: str, args: dict) -> tuple[str, str | None]:
+    @staticmethod
+    def _call_key(name: str, args: dict) -> tuple[str, str]:
+        try:
+            encoded = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            encoded = repr(args)
+        return name, encoded[:2000]
+
+    def _loop_guard(self, name: str, args: dict) -> str | None:
+        """Block an identical tool call that already failed to make progress.
+
+        Read-only MCP tools may legitimately repeat between actions, so they are
+        only blocked when three identical calls happen back to back. Any other
+        tool (actions, screenshots, clicks, terminal) is blocked when the exact
+        same call has already run twice in the last eight executed calls.
+        """
+        if name == "search_tools":
+            return None
+        key = self._call_key(name, args)
+        read_only = bool(self.mcp.entries.get(name, {}).get("read_only"))
+        if read_only:
+            blocked = len(self.recent_calls) >= 2 and self.recent_calls[-1] == key and self.recent_calls[-2] == key
+        else:
+            blocked = self.recent_calls[-8:].count(key) >= 2
+        if not blocked:
+            return None
+        return (
+            f"Loop guard: `{name}` with these exact arguments was already called and did not make "
+            "progress, so this call was NOT executed. Do not call it again with the same arguments. "
+            "Pick a different action, use a read-only tool to check what is currently possible, or "
+            "finish with a short summary of what blocked you."
+        )
+
+    async def _execute_mcp(self, name: str, args: dict, call_id: str) -> str:
+        if name not in self.mcp.revealed or name not in self.mcp.entries:
+            return (f"Error: {name!r} is not loaded. Call search_tools with keywords for what you need, "
+                    "then call the mcp_<server>_<tool> name it returns.")
+        if not await self._approve(name, args):
+            return "The user denied this action. Do not repeat it; ask how to proceed or choose another approach."
+        try:
+            return await self.mcp.call(name, args, call_id or f"call_{uuid4().hex[:12]}")
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}"
+            if "mcp_relay_" in detail:
+                detail += " (the MCP relay is unavailable for this task)"
+            return f"Error calling {name}: {detail}"
+
+    def _tool_load_skill(self, args: dict) -> str:
+        name = str(args.get("name") or "").strip()
+        skill = self.skills.get(name)
+        if skill is None:
+            available = ", ".join(sorted(self.skills)) or "none"
+            return f"Error: unknown skill {name!r}. Available skills: {available}."
+        rel = args.get("file") or args.get("path")
+        if rel:
+            if self.skill_dir is None:
+                return "Error: the skill directory is not available in this task."
+            try:
+                base = (Path(self.skill_dir) / name).resolve()
+                target = (base / str(rel).lstrip("/")).resolve()
+            except OSError as error:
+                return f"Error: cannot read {rel!r} from skill {name}: {error}"
+            if base != target and base not in target.parents:
+                return f"Error: {rel!r} is outside skill {name}."
+            if not target.is_file():
+                try:
+                    files = sorted(str(p.relative_to(base)) for p in base.rglob("*") if p.is_file() and p.name != "SKILL.md")
+                except OSError:
+                    files = []
+                return (f"Error: skill {name} has no file {rel!r}. "
+                        f"Available reference files: {', '.join(files) or 'none'}.")
+            self.skills_loaded.add(name)
+            return _truncate(target.read_text(encoding="utf-8", errors="replace"), 60000)
+        self.skills_loaded.add(name)
+        return _truncate(skill.instructions, 60000)
+
+    async def _execute_tool(self, name: str, args: dict, call_id: str = "") -> tuple[str, str | None]:
+        if name == "load_skill":
+            return self._tool_load_skill(args), None
+        if name == "search_tools":
+            query = args.get("query")
+            if not isinstance(query, str):
+                queries = args.get("queries")
+                query = " ".join(str(q) for q in queries if isinstance(q, str)) if isinstance(queries, list) else ""
+            if not query.strip():
+                return "Error: search_tools needs a non-empty 'query' string.", None
+            if not self.mcp.configured:
+                return "No MCP servers are configured for this task. Use the desktop tools instead.", None
+            _, message = self.mcp.search(query)
+            self._save_sidecar()
+            return message, None
+        if name.startswith("mcp_"):
+            return await self._execute_mcp(name, args, call_id), None
         if name not in _TOOL_NAMES:
             return f"Error: unknown tool {name!r}. Available tools: {', '.join(sorted(_TOOL_NAMES))}", None
         if name == "get_screen":
@@ -1143,6 +1386,12 @@ class FastSession:
             int(self.settings.limits.max_steps), int(self.settings.limits.max_substeps)
         )
         try:
+            await self.mcp.open()
+        except Exception as error:  # MCP is optional; the desktop tools must keep working
+            self.mcp.failures["mcp"] = f"{type(error).__name__}: {error}"[:300]
+        if self.mcp.revealed:
+            self.mcp.revealed = [name for name in self.mcp.revealed if name in self.mcp.entries]
+        try:
             while True:
                 finished, _ = self._handle_controls()
                 if finished:
@@ -1152,10 +1401,13 @@ class FastSession:
                     return self._read()
                 self.request_count += 1
                 self._save_running("fast_model_request", model_requests=1)
+                model_started_at = time.time()
+                model_started = time.monotonic()
                 self._audit({
                     "event": "model_request_started",
                     "step_id": FAST_STEP_ID,
                     "substep": self.request_count,
+                    "t": int(model_started_at * 1000),
                 })
                 try:
                     text, calls, reasoning = await self._call_model()
@@ -1165,6 +1417,7 @@ class FastSession:
                     })
                     self._finish("failed", f"Model request failed: {type(error).__name__}: {error}")
                     return self._read()
+                model_elapsed_ms = int((time.monotonic() - model_started) * 1000)
                 parts = []
                 if reasoning:
                     parts.append({"content": str(reasoning), "id": "reasoning_content", "part_kind": "thinking"})
@@ -1175,6 +1428,9 @@ class FastSession:
                     "phase": "executor",
                     "step_id": FAST_STEP_ID,
                     "response": {"model_name": self.model_settings.model, "parts": parts},
+                    "t": int(time.time() * 1000),
+                    "elapsed_ms": model_elapsed_ms,
+                    "usage": self._last_usage,
                 })
                 if not calls:
                     conclusion = (text or "").strip() or "Task finished."
@@ -1196,25 +1452,76 @@ class FastSession:
                     if not isinstance(args, dict):
                         args = {}
                     call_id = call["id"]
+                    guard_message = self._loop_guard(name, args)
+                    if guard_message is not None:
+                        self.loop_blocks += 1
+                        self._audit({
+                            "event": "tool_loop_blocked", "tool": name, "call_id": call_id,
+                            "step_id": FAST_STEP_ID, "arguments": _strip_images(args),
+                            "consecutive": self.loop_blocks,
+                        })
+                        self._audit({
+                            "event": "tool_finished", "tool": name, "call_id": call_id,
+                            "step_id": FAST_STEP_ID, "result": {"output": guard_message},
+                        })
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": guard_message,
+                        })
+                        if self.loop_blocks >= 3:
+                            self._finish(
+                                "failed",
+                                "Stopped by loop guard: the same ineffective tool call was repeated three "
+                                "times without progress. Review the state and resume with more specific "
+                                "guidance, or stop the task.",
+                            )
+                            return self._read()
+                        continue
+                    self.loop_blocks = 0
+                    tool_started = time.monotonic()
                     self._audit({
                         "event": "tool_started", "tool": name, "call_id": call_id,
                         "step_id": FAST_STEP_ID, "arguments": _strip_images(args),
+                        "t": int(time.time() * 1000),
                     })
                     try:
-                        result_text, image_url = await self._execute_tool(name, args)
+                        result_text, image_url = await self._execute_tool(name, args, call_id)
                     except _Stopped:
                         return self._read()
                     except Exception as error:
                         result_text, image_url = f"Error: {type(error).__name__}: {error}", None
+                    tool_elapsed_ms = int((time.monotonic() - tool_started) * 1000)
+                    self.recent_calls.append(self._call_key(name, args))
+                    self.recent_calls = self.recent_calls[-12:]
+                    text_result = str(result_text)
+                    if text_result.lstrip().startswith("Error"):
+                        self.problem_streak += 1
+                    else:
+                        self.problem_streak = 0
+                    if self.problem_streak >= 4:
+                        text_result += (
+                            f"\n\nHINT: {self.problem_streak} tool calls in a row returned an error. "
+                            "Stop guessing: call a read-only tool to look up the exact valid names, ids "
+                            "or coordinates, then try a different action at most once. If the same "
+                            "blocker remains, finish this phase and report it instead of retrying."
+                        )
+                        self.problem_streak = 0
+                        self._audit({
+                            "event": "tool_failure_streak_hint", "tool": name,
+                            "step_id": FAST_STEP_ID,
+                        })
                     self._audit({
                         "event": "tool_finished", "tool": name, "call_id": call_id,
                         "step_id": FAST_STEP_ID,
-                        "result": {"output": _truncate(str(result_text), 1200)},
+                        "result": {"output": _truncate(text_result, 1200)},
+                        "t": int(time.time() * 1000),
+                        "elapsed_ms": tool_elapsed_ms,
                     })
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": _truncate(str(result_text), 5000),
+                        "content": _truncate(text_result, 12000),
                     })
                     if image_url:
                         images.append(image_url)
@@ -1228,6 +1535,7 @@ class FastSession:
                     })
                 self._save_sidecar()
         finally:
+            await self.mcp.close()
             await self._close_client()
 
 
@@ -1253,10 +1561,13 @@ async def _run(settings: Settings, task_id: str, *, query: str | None, mode: str
                     session.messages = sidecar.get("messages") or []
                     session.semantic_state_id = sidecar.get("semantic_state_id")
                     session.visual_state = sidecar.get("visual_state")
+                    revealed = sidecar.get("mcp_revealed")
+                    if isinstance(revealed, list):
+                        session.mcp.revealed = [name for name in revealed if isinstance(name, str)]
                 else:
                     # Legacy/ordinary tasks cannot be resumed by the fast loop.
                     session.messages = [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": _system_prompt(settings, state.get("query") or "")},
                         {"role": "user", "content": state["query"]},
                     ]
                 session._save_running("fast_resumed")
@@ -1274,7 +1585,7 @@ async def _run(settings: Settings, task_id: str, *, query: str | None, mode: str
                 task_id=task_id, token=token,
             )
             session.messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": _system_prompt(settings, query or "")},
                 {"role": "user", "content": query or ""},
             ]
             session._save_sidecar()

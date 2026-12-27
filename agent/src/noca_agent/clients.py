@@ -11,9 +11,14 @@ from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx2
-from pydantic_ai import ModelRetry
 
 from .config import Settings
+
+
+def _model_retry(message: str):
+    """Lazily build pydantic_ai.ModelRetry (importing pydantic_ai costs ~2 s at startup)."""
+    from pydantic_ai import ModelRetry
+    return ModelRetry(message)
 
 
 def operation_finished(state: dict) -> bool:
@@ -46,7 +51,7 @@ def required(**values: Any) -> dict[str, Any]:
         if value is None or value == [] or (value == "" and key not in ("text", "content"))
     ]
     if missing:
-        raise ModelRetry("Required arguments: " + ", ".join(missing))
+        raise _model_retry("Required arguments: " + ", ".join(missing))
     return values
 
 
@@ -162,7 +167,7 @@ class ServiceClients:
                     guidance = ("Obtain a fresh observation and reassess the target before acting."
                                 if code in refresh else
                                 "Correct the action arguments using the tool schema and service capabilities.")
-                    raise ModelRetry(f"Computer Interaction rejected the request: {code}. {guidance}")
+                    raise _model_retry(f"Computer Interaction rejected the request: {code}. {guidance}")
                 raise ServiceError(f"service_http_{response.status_code}", uncertain=False)
         if not 200 <= response.status_code < 300:
             # A failed server response is not proof that a submitted action did not happen.
@@ -183,6 +188,7 @@ class ServiceClients:
         return result
 
     async def observe_computer(self) -> dict:
+        from pydantic_ai import ModelRetry
         try:
             result = await self.interaction.computer("screenshot")
         except ModelRetry:
@@ -277,7 +283,7 @@ class ServiceClients:
             "cleanup": ("/session/cleanup", {}),
         }
         if command not in routes and command not in ("init", "clipboard_read", "clipboard_clear"):
-            raise ModelRetry("Unknown browser command")
+            raise _model_retry("Unknown browser command")
         data = routes.get(command, ("", {}))[1].copy()
         if command in (
             "click",
@@ -369,7 +375,7 @@ class ServiceClients:
         """
         if command in ("run", "run_async"):
             if timeout <= 0:
-                raise ModelRetry("timeout must be positive")
+                raise _model_retry("timeout must be positive")
             data = required(command=shell_command)
             data.update(timeout=timeout, working_directory=working_directory)
             result = await self.request(
@@ -420,7 +426,7 @@ class ServiceClients:
                 data["encoding"] = encoding
             if command == "write_file":
                 if content is None:
-                    raise ModelRetry("content is required")
+                    raise _model_retry("content is required")
                 data["content"] = content
             route = {
                 "read_file": "read",
@@ -431,4 +437,4 @@ class ServiceClients:
             return await self.request(
                 "terminal", "POST", "/file/" + route, data=data, mutating=command == "write_file"
             )
-        raise ModelRetry("Unknown terminal command")
+        raise _model_retry("Unknown terminal command")

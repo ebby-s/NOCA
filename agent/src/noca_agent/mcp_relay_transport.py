@@ -5,16 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
-import anyio
-from fastmcp.client.transports.base import ClientTransport, TransportOptions
-from mcp import types
-from mcp.shared.message import SessionMessage
-from pydantic import TypeAdapter
-
+# Latency: the MCP/FastMCP SDK imports (~1.5 s) are kept out of this module and
+# RelayTransport is loaded lazily so the secure-launch handshake and the fast
+# runner's raw relay client do not pay for them at startup.
 from .mcp_relay_protocol import MAX_FRAME, VERSION, RelayError, canonical, strict_json, verify
 
 runtime_identity = ContextVar("noca_mcp_runtime_identity", default=None)
@@ -39,7 +35,7 @@ class RelayConnection:
         self.sequence = 0
         self.lock = asyncio.Lock()
 
-    async def __aenter__(self):
+    async def connect(self):
         try:
             self.reader, self.writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(self.socket_path), limit=MAX_FRAME), 10)
@@ -49,14 +45,20 @@ class RelayConnection:
                 raise RelayError("mcp_relay_access_denied")
             return self
         except BaseException:
-            if hasattr(self, "writer"):
-                self.writer.close()
-                await self.writer.wait_closed()
+            await self.close()
             raise
 
+    async def close(self):
+        writer = getattr(self, "writer", None)
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+
+    async def __aenter__(self):
+        return await self.connect()
+
     async def __aexit__(self, *args):
-        self.writer.close()
-        await self.writer.wait_closed()
+        await self.close()
 
     async def send(self, payload):
         value = canonical({"auth": self.identity.sign(self.channel, payload)}) + b"\n"
@@ -87,45 +89,13 @@ class RelayConnection:
         return payload
 
 
-class RelayTransport(ClientTransport):
-    def __init__(self, socket_path, server, identity):
-        self.socket_path, self.server, self.identity = socket_path, server, identity
-        self.failure = None
-
-    @asynccontextmanager
-    async def connect_session(self, *, transport_options=None, **session_kwargs):
-        options = transport_options or TransportOptions()
-        async with RelayConnection(self.socket_path, self.identity, self.server) as connection:
-            incoming_writer, incoming = anyio.create_memory_object_stream(0)
-            outgoing, outgoing_reader = anyio.create_memory_object_stream(0)
-
-            async def read():
-                async with incoming_writer:
-                    try:
-                        while True:
-                            payload = await connection.receive()
-                            if payload.get("op") != "rpc":
-                                raise RelayError("mcp_relay_access_denied")
-                            value = TypeAdapter(types.JSONRPCMessage).validate_python(payload["message"])
-                            await incoming_writer.send(SessionMessage(value))
-                    except Exception as error:
-                        self.failure = error
-                        await incoming_writer.send(error)
-
-            async def write():
-                async with outgoing_reader:
-                    async for value in outgoing_reader:
-                        payload = wire_message(value.message)
-                        await connection.send({"op": "rpc", "message": payload})
-
-            async with anyio.create_task_group() as group:
-                group.start_soon(read)
-                group.start_soon(write)
-                try:
-                    async with options.session_class(incoming, outgoing, **session_kwargs) as session:
-                        yield session
-                finally:
-                    group.cancel_scope.cancel()
+def __getattr__(name):
+    """Load the SDK-backed transport only when a generic MCP session asks for it."""
+    if name == "RelayTransport":
+        from .mcp_relay_client import RelayTransport
+        globals()[name] = RelayTransport
+        return RelayTransport
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 async def control(socket_path, identity, method, *, timeout=20, **arguments):

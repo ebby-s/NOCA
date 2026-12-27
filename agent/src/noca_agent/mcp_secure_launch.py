@@ -32,13 +32,22 @@ async def activate(settings, identity):
 
 
 async def execute_task(settings, args):
-    """The protected entry point uses the same approval policy as `run`."""
-    from .executor import needs_approval
-    from .orchestrator import run_task, resume_task
+    """The protected entry point uses the same single-loop runner and approval policy as `run`."""
+    from .fast_runner import run_task, resume_task
+
+    def approval_required(tool, arguments):
+        if args.approve_tools:
+            return False
+        # Latency: importing executor pulls pydantic-ai/openai (~2.5 s). The fast
+        # runner already enforces its own read-only approval policy; only load the
+        # heavy executor when a task actually runs without --approve-tools.
+        from .executor import needs_approval
+        return needs_approval(tool, arguments)
+
     if args.operation == "run":
         return await run_task(
             settings, args.task_id, args.query, "sequential",
-            approval_required=lambda tool, arguments: not args.approve_tools and needs_approval(tool, arguments),
+            approval_required=approval_required,
             approve_tools=args.approve_tools,
         )
     # Resume restores the saved policy; a new launch flag cannot broaden it.

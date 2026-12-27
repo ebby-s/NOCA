@@ -12,9 +12,8 @@ from urllib.parse import quote
 
 import httpx2
 from pydantic import Field
-from pydantic_ai import ModelRetry
 
-from .clients import ServiceError, required
+from .clients import ServiceError, _model_retry, required
 from .interaction_models import Action
 
 if TYPE_CHECKING:
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
 def grid_point(size: tuple[int, int], scale: int, x: float, y: float) -> tuple[int, int]:
     """Map the inclusive grid edges to the first and last addressable pixels."""
     if not (0 <= x <= scale and 0 <= y <= scale):
-        raise ModelRetry(f"Screenshot coordinates must be within the 0-{scale} grid.")
+        raise _model_retry(f"Screenshot coordinates must be within the 0-{scale} grid.")
     width, height = size
     return min(round(x * width / scale), width - 1), min(round(y * height / scale), height - 1)
 
@@ -34,7 +33,7 @@ def grid_region(size: tuple[int, int], scale: int, x: float, y: float,
     """Round both edges together so a valid region stays inside the screenshot."""
     if not (0 <= x < scale and 0 <= y < scale and width > 0 and height > 0
             and x + width <= scale and y + height <= scale):
-        raise ModelRetry(f"The entire screenshot region must fit within the 0-{scale} grid.")
+        raise _model_retry(f"The entire screenshot region must fit within the 0-{scale} grid.")
     left, top = grid_point(size, scale, x, y)
     right = round((x + width) * size[0] / scale)
     bottom = round((y + height) * size[1] / scale)
@@ -107,7 +106,7 @@ class ComputerInteraction:
                     continue
                 size = self._geometry.get(state_id)
                 if size is None:
-                    raise ModelRetry("Use the state_id of a fresh computer screenshot for capture_px. "
+                    raise _model_retry("Use the state_id of a fresh computer screenshot for capture_px. "
                                      "For an accessibility snapshot use its refs or desktop_px bounds.")
                 if "point" in target:
                     spec["x"], spec["y"] = grid_point(size, scale, spec["x"], spec["y"])
@@ -198,11 +197,11 @@ class ComputerInteraction:
         accessibility. Refresh observations after actions or expired-state errors.
         """
         if root_id and display_id:
-            raise ModelRetry("Supply root_id or display_id, not both")
+            raise _model_retry("Supply root_id or display_id, not both")
         routes = {"screenshot": "/screenshot/", "screen": "/screenshot/screen",
                   "capabilities": "/screenshot/capabilities"}
         if action not in routes:
-            raise ModelRetry("Unknown computer observation")
+            raise _model_retry("Unknown computer observation")
         params = {k: v for k, v in {"root_id": root_id, "display_id": display_id}.items()
                   if v is not None} if action == "screenshot" else None
         return await self._request("GET", routes[action], params=params)
@@ -290,7 +289,7 @@ class ComputerInteraction:
                 else:
                     data.update(offset=offset, length=length, source=source)
             else:
-                raise ModelRetry("Unknown accessibility command")
+                raise _model_retry("Unknown accessibility command")
             if cursor is not None and command in ("search", "expand"):
                 data["cursor"] = cursor
         route = "read-text" if command == "read_text" else command
