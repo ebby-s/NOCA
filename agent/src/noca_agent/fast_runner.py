@@ -565,6 +565,8 @@ class FastSession:
         self.visual_state: dict | None = None
         self.request_count = 0
         self.reached_limit: str | None = None
+        self._last_prompt_tokens: int | None = None
+        self._last_prompt_chars: int = 0
         self.client: Any = None
         self._http_client: Any = None
 
@@ -768,6 +770,93 @@ class FastSession:
         except StoreError:
             pass
 
+    @staticmethod
+    def _message_chars(messages: list[dict]) -> int:
+        try:
+            return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+        except Exception:
+            return sum(len(str(m)) for m in messages)
+
+    def _context_limits(self) -> tuple[int, int]:
+        """Return (soft_limit_tokens, target_tokens_after_trim)."""
+        model = self.model_settings
+        context_window = getattr(model, "context_window", None)
+        env_soft = os.environ.get("NOCA_FAST_CONTEXT_SOFT_TOKENS", "").strip()
+        try:
+            soft = int(env_soft) if env_soft else None
+        except ValueError:
+            soft = None
+        if soft is None:
+            # Qwen4-35B on the 4090 router has a 400K context window; keep
+            # plenty of headroom for output + tool schemas. If a model sets
+            # context_window explicitly, use 65% of it.
+            soft = int(context_window * 0.65) if context_window else 250000
+        target = int(soft * 0.62)
+        return max(8000, soft), max(6000, target)
+
+    def _maybe_trim_context(self) -> int:
+        """Drop oldest assistant/tool turns when the prompt approaches the context limit.
+
+        Game tasks run for hundreds of requests; without this the prompt grows
+        unbounded (~170K tokens by request 400) and eventually overflows the
+        model context window. Keep the system prompt + original user task and
+        the newest complete assistant/tool rounds.
+        """
+        messages = self.messages
+        if len(messages) < 12:
+            return 0
+        soft_limit, target = self._context_limits()
+        chars = self._message_chars(messages)
+        if self._last_prompt_tokens and self._last_prompt_chars:
+            ratio = float(self._last_prompt_tokens) / max(1, self._last_prompt_chars)
+        else:
+            ratio = 1.0 / 2.8
+        est = int(chars * ratio)
+        if est < soft_limit:
+            return 0
+        prefix_len = 2 if len(messages) > 2 and messages[0].get("role") == "system" else 1
+        prefix_chars = self._message_chars(messages[:prefix_len])
+        marker = {
+            "role": "user",
+            "content": ("[Earlier conversation was trimmed to fit the context window. "
+                        "The system skill instructions and original task remain above; "
+                        "use the live game-state tools for the current state.]"),
+        }
+        marker_chars = len(json.dumps(marker, ensure_ascii=False))
+        # Candidate cut points must start at an assistant message so no
+        # tool result is orphaned from its assistant tool_calls message.
+        chosen = None
+        for idx in range(prefix_len, len(messages)):
+            if messages[idx].get("role") != "assistant":
+                continue
+            if len(messages) - idx < 8:
+                break
+            new_chars = prefix_chars + marker_chars + (chars - self._message_chars(messages[:idx]))
+            new_est = int(new_chars * ratio)
+            if new_est <= target:
+                chosen = idx
+                break
+        if chosen is None:
+            # Even the shortest valid suffix is too big; keep the last 8+
+            # messages starting at an assistant boundary.
+            for idx in range(len(messages) - 8, prefix_len - 1, -1):
+                if 0 <= idx < len(messages) and messages[idx].get("role") == "assistant":
+                    chosen = idx
+                    break
+        if chosen is None or chosen <= prefix_len:
+            return 0
+        removed = messages[prefix_len:chosen]
+        self.messages = messages[:prefix_len] + [marker] + messages[chosen:]
+        self._save_sidecar()
+        self._audit({
+            "event": "context_trimmed",
+            "removed_messages": len(removed),
+            "estimated_tokens_before": est,
+            "estimated_tokens_after": int(self._message_chars(self.messages) * ratio),
+            "soft_limit": soft_limit,
+        })
+        return len(removed)
+
     async def _call_model(self) -> tuple[str | None, list[dict], str | None]:
         self._last_usage = None
         pruned = _prune_old_images(self.messages)
@@ -826,6 +915,12 @@ class FastSession:
 
         usage = data.get("usage")
         self._last_usage = usage if isinstance(usage, dict) else None
+        try:
+            self._last_prompt_tokens = int((usage or {}).get("prompt_tokens") or 0) or None
+            self._last_prompt_chars = self._message_chars(self.messages)
+        except Exception:
+            self._last_prompt_tokens = None
+            self._last_prompt_chars = 0
         choices = data.get("choices") or []
         choice = choices[0] if choices and isinstance(choices[0], dict) else None
         if choice is None:
@@ -1385,9 +1480,18 @@ class FastSession:
 
     # ------------------------------------------------------------------ loop
     async def run(self) -> dict:
-        limit = getattr(self.settings.limits, "max_model_requests", None) or min(
-            int(self.settings.limits.max_steps), int(self.settings.limits.max_substeps)
-        )
+        limit = getattr(self.settings.limits, "max_model_requests", None)
+        if limit is None:
+            # Fast-loop game/desktop tasks are long-running; the generic
+            # 400-step harness default is far too low (it stopped a game
+            # after 75 turns). Default to a high ceiling; an explicit
+            # max_model_requests in config still takes precedence.
+            try:
+                limit = int(os.environ.get("NOCA_FAST_MAX_MODEL_REQUESTS", "100000"))
+            except ValueError:
+                limit = 100000
+        else:
+            limit = int(limit)
         try:
             await self.mcp.open()
         except Exception as error:  # MCP is optional; the desktop tools must keep working
@@ -1403,6 +1507,7 @@ class FastSession:
                     self._finish("failed", f"Stopped after {self.request_count} model requests without finishing.")
                     return self._read()
                 self.request_count += 1
+                self._maybe_trim_context()
                 self._save_running("fast_model_request", model_requests=1)
                 model_started_at = time.time()
                 model_started = time.monotonic()
