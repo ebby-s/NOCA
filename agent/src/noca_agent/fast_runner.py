@@ -1271,7 +1271,10 @@ class FastSession:
         tool (actions, screenshots, clicks, terminal) is blocked when the exact
         same call has already run twice in the last eight executed calls.
         """
-        if name == "search_tools":
+        if name == "search_tools" or name.endswith("_respond_to_diplomacy"):
+            # search_tools advances its revealed set; respond_to_diplomacy
+            # legitimately repeats the same arguments across multi-round
+            # first-meeting / proposal sessions until SESSION_CLOSED.
             return None
         key = self._call_key(name, args)
         read_only = bool(self.mcp.entries.get(name, {}).get("read_only"))
